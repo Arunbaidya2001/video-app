@@ -5,6 +5,7 @@ import tempfile
 import glob
 import whisper
 import warnings
+import time
 from google import genai
 
 warnings.filterwarnings("ignore")
@@ -45,14 +46,24 @@ def process_text_to_ai(raw_text):
     {raw_text[:15000]}
     """
     
-    try:
-        response = client.models.generate_content(
-            model='gemini-3.8-flash',
-            contents=prompt
-        )
-        return response.text
-    except Exception as e:
-        return f"AI Error: {str(e)}"
+    # Retry mechanism: try 3 times, waiting 2, 4, 8 seconds
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model='gemini-3.8-flash',
+                contents=prompt
+            )
+            return response.text
+        except Exception as e:
+            error_msg = str(e)
+            # If it's the last attempt, return the error
+            if attempt == 2:
+                return f"AI Error after 3 retries: {error_msg}\n\n(Note: If this is a 503 error, Google's servers are overloaded. Please wait a minute and try again)."
+            
+            # Wait before trying again (2 seconds, then 4 seconds)
+            wait_time = 2 ** (attempt + 1)
+            st.warning(f"Google servers are busy (Error: {error_msg[:50]}...). Retrying in {wait_time} seconds...")
+            time.sleep(wait_time)
 
 # --- UI Layout ---
 tab1, tab2 = st.tabs(["🔗 Analyze via Link", "📁 Upload Video/Audio File"])
