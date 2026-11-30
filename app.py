@@ -31,6 +31,9 @@ def process_text_to_ai(raw_text):
     if len(raw_text) < 50:
         return "Error: Text too short. Check if the video has clear speech."
 
+    # Limit text to 15,000 characters to prevent crashing the 1.5 model
+    safe_text = raw_text[:15000]
+
     prompt = f"""
     You are a professional video structure analyst. Analyze the transcript below and output a reusable "content creation template".
     Output language must match the video language.
@@ -43,10 +46,9 @@ def process_text_to_ai(raw_text):
     5. **Reusable Formula for Creators**
 
     Transcript:
-    {raw_text[:15000]}
+    {safe_text}
     """
     
-    # Retry mechanism: try 3 times, waiting 2, 4, 8 seconds
     for attempt in range(3):
         try:
             response = client.models.generate_content(
@@ -56,13 +58,11 @@ def process_text_to_ai(raw_text):
             return response.text
         except Exception as e:
             error_msg = str(e)
-            # If it's the last attempt, return the error
             if attempt == 2:
-                return f"AI Error after 3 retries: {error_msg}\n\n(Note: If this is a 503 error, Google's servers are overloaded. Please wait a minute and try again)."
+                return f"AI Error after 3 retries: {error_msg}"
             
-            # Wait before trying again (2 seconds, then 4 seconds)
             wait_time = 2 ** (attempt + 1)
-            st.warning(f"Google servers are busy (Error: {error_msg[:50]}...). Retrying in {wait_time} seconds...")
+            st.warning(f"Google servers are busy. Retrying in {wait_time} seconds...")
             time.sleep(wait_time)
 
 # --- UI Layout ---
@@ -120,7 +120,7 @@ with tab1:
                         st.markdown("### Analysis Result")
                         st.write(process_text_to_ai(raw_text))
                 except Exception as e:
-                    st.error(f"Download Error: {str(e)} (YouTube is likely blocking this server. Please use the Upload tab instead).")
+                    st.error(f"Download Error: {str(e)}")
 
 with tab2:
     uploaded_file = st.file_uploader("Upload a video or audio file", type=['mp4', 'mp3', 'wav', 'm4a', 'mov'])
@@ -129,7 +129,6 @@ with tab2:
             with st.spinner("Extracting audio and transcribing... (this takes a moment)"):
                 try:
                     with tempfile.TemporaryDirectory() as tmpdir:
-                        # Save uploaded file
                         file_path = os.path.join(tmpdir, uploaded_file.name)
                         with open(file_path, "wb") as f:
                             f.write(uploaded_file.getbuffer())
