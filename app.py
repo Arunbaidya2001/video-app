@@ -1,7 +1,12 @@
+import base64
+import io
+import json
 import os
 import re
+import subprocess
 import tempfile
 import time
+import wave
 from urllib.parse import parse_qs, urlparse
 
 import streamlit as st
@@ -19,7 +24,7 @@ st.set_page_config(
 
 st.title("🎬 Video Structure Analyzer & Script Studio")
 st.caption(
-    "Analyze any reference video's structure, hooks, pacing, and style — then turn your own topic or rough draft into a ready-to-record script in that exact style."
+    "Analyze any reference video's structure, hooks, pacing, and style — then generate a matching script, AI voiceover, and rendered MP4 video right inside this app."
 )
 
 # --- Model Configuration ---
@@ -28,6 +33,26 @@ MODEL_CHAIN = [
     "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+]
+
+TTS_MODEL_CHAIN = [
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+]
+
+TTS_VOICES = [
+    "Kore",
+    "Puck",
+    "Charon",
+    "Fenrir",
+    "Aoede",
+    "Despina",
+    "Zephyr",
+]
+
+VIDEO_ENGINES = [
+    "Gemini Omni 1.2 Flash (3–15s clips + native audio)",
+    "Veo 3.1 Fast (5–8s clips)",
 ]
 
 MIME_TYPES = {
@@ -78,9 +103,10 @@ with st.sidebar:
 
     st.divider()
     st.markdown(
-        "**How it works:**\n"
-        "1. **Analyze** a reference video (YouTube link, other video link, uploaded file, or pasted transcript).\n"
-        "2. **Generate** a matching script from your own topic or rough draft."
+        "**3-Step Workflow:**\n"
+        "1. **Analyze** a reference video (link, file, or transcript).\n"
+        "2. **Generate** a matching script on your own topic.\n"
+        "3. **Produce** AI voiceover audio, video prompts, or rendered MP4 clips."
     )
 
 if not api_key:
@@ -90,12 +116,18 @@ if not api_key:
 client = genai.Client(api_key=api_key)
 
 # --- Session State ---
-if "analysis_result" not in st.session_state:
-    st.session_state.analysis_result = ""
-if "reference_label" not in st.session_state:
-    st.session_state.reference_label = ""
-if "generated_script" not in st.session_state:
-    st.session_state.generated_script = ""
+for key, default in {
+    "analysis_result": "",
+    "reference_label": "",
+    "generated_script": "",
+    "voiceover_text": "",
+    "voiceover_wav": None,
+    "video_prompts": "",
+    "rendered_clips": [],
+    "final_video_bytes": None,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
 # --- Helpers ---
@@ -152,7 +184,10 @@ def generate_with_fallback(contents, primary_model: str, status_box=None) -> str
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
-                is_transient = any(code in err_str for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded"))
+                is_transient = any(
+                    code in err_str
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded")
+                )
                 if is_transient and attempt == 0:
                     if status_box:
                         status_box.warning(f"`{model_name}` is busy, retrying in 3s...")
@@ -163,6 +198,221 @@ def generate_with_fallback(contents, primary_model: str, status_box=None) -> str
                 break
 
     raise RuntimeError(f"All models failed. Last error: {last_error}")
+
+
+def ensure_wav_bytes(raw_audio: bytes) -> bytes:
+    if raw_audio[:4] == b"RIFF":
+        return raw_audio
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(raw_audio)
+    return buf.getvalue()
+
+
+def generate_tts_audio(
+    text: str,
+    voice_name: str,
+    style_note: str,
+    primary_tts_model: str,
+    status_box=None,
+) -> bytes:
+    ordered_models = [primary_tts_model] + [m for m in TTS_MODEL_CHAIN if m != primary_tts_model]
+    last_error = None
+
+    if style_note.strip():
+        tts_input = f"Read the following script aloud in a {style_note.strip()} tone. Output only the spoken words:\n\n{text.strip()}"
+    else:
+        tts_input = text.strip()
+
+    for model_name in ordered_models:
+        for attempt in range(2):
+            try:
+                configs_to_try = [
+                    {
+                        "response_modalities": ["AUDIO"],
+                        "speech_config": {"voice_config": {"voice": voice_name}},
+                    },
+                    types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                    voice_name=voice_name
+                                )
+                            )
+                        ),
+                    ),
+                ]
+                response = None
+                cfg_err = None
+                for cfg in configs_to_try:
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=tts_input,
+                            config=cfg,
+                        )
+                        break
+                    except Exception as inner_exc:
+                        cfg_err = inner_exc
+                        if "503" in str(inner_exc) or "429" in str(inner_exc):
+                            raise inner_exc
+
+                if response is None:
+                    raise cfg_err or RuntimeError("TTS request failed.")
+
+                for part in getattr(response, "parts", []) or []:
+                    if getattr(part, "inline_data", None) and part.inline_data.data:
+                        return ensure_wav_bytes(part.inline_data.data)
+
+                for cand in getattr(response, "candidates", []) or []:
+                    for part in getattr(cand.content, "parts", []) or []:
+                        if getattr(part, "inline_data", None) and part.inline_data.data:
+                            return ensure_wav_bytes(part.inline_data.data)
+
+                raise RuntimeError("No audio data returned by TTS model.")
+            except Exception as exc:
+                last_error = exc
+                err_str = str(exc)
+                is_transient = any(
+                    code in err_str
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded")
+                )
+                if is_transient and attempt == 0:
+                    if status_box:
+                        status_box.warning(f"`{model_name}` is busy, retrying in 3s...")
+                    time.sleep(3)
+                    continue
+                if status_box and model_name != ordered_models[-1]:
+                    status_box.info(f"Switching from `{model_name}` to fallback TTS model...")
+                break
+
+    raise RuntimeError(f"Voiceover generation failed. Last error: {last_error}")
+
+
+def render_single_video_clip(
+    prompt_text: str,
+    engine_choice: str,
+    aspect_code: str,
+    clip_seconds: int,
+    status_box=None,
+) -> bytes:
+    """Render an MP4 clip directly via Gemini Omni 1.2 Flash or Veo 3.1."""
+    if "Omni" in engine_choice:
+        omni_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        full_prompt = (
+            f"{prompt_text.strip()} "
+            f"[Aspect ratio: {aspect_code}, duration: {clip_seconds} seconds, smooth cinematic motion, no watermarks]"
+        )
+        interaction = omni_client.interactions.create(
+            model="gemini-omni-1.2-flash",
+            input=full_prompt,
+        )
+        out_vid = getattr(interaction, "output_video", None)
+        if out_vid and getattr(out_vid, "data", None):
+            data = out_vid.data
+            if isinstance(data, str):
+                return base64.b64decode(data)
+            return data
+        raise RuntimeError("Gemini Omni did not return video data.")
+
+    # Veo 3.1 Fast fallback/option
+    veo_duration = max(5, min(8, clip_seconds))
+    operation = client.models.generate_videos(
+        model="veo-3.1-fast-generate-001",
+        prompt=prompt_text.strip(),
+        config=types.GenerateVideosConfig(
+            aspect_ratio=aspect_code,
+            number_of_videos=1,
+            duration_seconds=veo_duration,
+            resolution="720p",
+        ),
+    )
+    while not operation.done:
+        if status_box:
+            status_box.info("Rendering video clip with Veo 3.1...")
+        time.sleep(8)
+        operation = client.operations.get(operation)
+
+    if not operation.response or not operation.response.generated_videos:
+        raise RuntimeError("Veo did not return a video.")
+
+    vid_obj = operation.response.generated_videos[0]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = os.path.join(tmpdir, "clip.mp4")
+        client.files.download(file=vid_obj.video, destination=out_path)
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
+def stitch_clips_ffmpeg(clips_bytes: list[bytes], voiceover_wav: bytes | None = None) -> bytes:
+    """Concatenate MP4 clips and optionally overlay a voiceover WAV track using ffmpeg."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        list_path = os.path.join(tmpdir, "concat.txt")
+        with open(list_path, "w", encoding="utf-8") as lf:
+            for idx, clip_data in enumerate(clips_bytes):
+                clip_path = os.path.join(tmpdir, f"clip_{idx}.mp4")
+                with open(clip_path, "wb") as cf:
+                    cf.write(clip_data)
+                lf.write(f"file '{clip_path}'\n")
+
+        merged_video = os.path.join(tmpdir, "merged.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", merged_video,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        final_path = merged_video
+        if voiceover_wav:
+            vo_path = os.path.join(tmpdir, "voiceover.wav")
+            with open(vo_path, "wb") as vf:
+                vf.write(voiceover_wav)
+            final_with_vo = os.path.join(tmpdir, "final_with_vo.mp4")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", merged_video, "-i", vo_path,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-shortest", final_with_vo,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            final_path = final_with_vo
+
+        with open(final_path, "rb") as f:
+            return f.read()
+
+
+def extract_scene_prompts_json(
+    script_text: str,
+    visual_style: str,
+    aspect_code: str,
+    num_clips: int,
+    primary_model: str,
+) -> list[dict]:
+    prompt = f"""Convert the script below into exactly {num_clips} sequential video scenes for AI video generation.
+Return ONLY a valid JSON array of objects, with no markdown fences or extra text.
+Each object must have:
+- "title": short scene label (e.g., "Scene 1: Hook")
+- "prompt": detailed visual prompt for {visual_style} style in {aspect_code} framing (subject, action, camera movement, lighting, clean composition, no text overlays or watermarks)
+
+Script:
+{script_text}"""
+    raw = generate_with_fallback(prompt, primary_model)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    data = json.loads(cleaned)
+    if not isinstance(data, list) or not data:
+        raise ValueError("Model did not return a valid scene list.")
+    return data[:num_clips]
 
 
 def upload_and_wait(file_path: str, mime_type: str, status_box=None):
@@ -253,6 +503,31 @@ def build_script_prompt(
 3. **Delivery & Pacing Notes**: 3 quick tips on voice, cuts, and energy to match the reference style."""
 
 
+def build_video_prompts_prompt(
+    script_text: str,
+    target_tool: str,
+    aspect_ratio: str,
+    visual_style: str,
+) -> str:
+    return f"""You are an AI video director and prompt engineer.
+Convert the production script below into a **scene-by-scene list of ready-to-paste prompts** for **{target_tool}**.
+
+### Parameters
+- **Target Tool / Format**: {target_tool}
+- **Aspect Ratio**: {aspect_ratio}
+- **Visual Style**: {visual_style}
+
+### Script
+{script_text}
+
+### Output Format
+For each beat/scene in the script, output:
+- **Scene # — [Timestamp] (Duration)**
+  - **Spoken Line:** (brief quote of the matching narration)
+  - **Video Prompt (copy-paste):** (detailed visual prompt specifying subject, action, camera angle/movement, lighting, mood, {visual_style} aesthetic, {aspect_ratio} framing, clean composition, no watermarks)
+  - **On-Screen Text / Caption Overlay:** (short punchy text if applicable)"""
+
+
 # --- STEP 1: ANALYZE REFERENCE VIDEO ---
 st.header("Step 1: Analyze a Reference Video")
 
@@ -307,6 +582,10 @@ with tab_link:
                     st.session_state.analysis_result = analysis
                     st.session_state.reference_label = url_input.strip()
                     st.session_state.generated_script = ""
+                    st.session_state.voiceover_wav = None
+                    st.session_state.video_prompts = ""
+                    st.session_state.rendered_clips = []
+                    st.session_state.final_video_bytes = None
                 except Exception as exc:
                     status.empty()
                     st.error(
@@ -345,6 +624,10 @@ with tab_upload:
                     st.session_state.analysis_result = analysis
                     st.session_state.reference_label = uploaded_file.name
                     st.session_state.generated_script = ""
+                    st.session_state.voiceover_wav = None
+                    st.session_state.video_prompts = ""
+                    st.session_state.rendered_clips = []
+                    st.session_state.final_video_bytes = None
                 except Exception as exc:
                     status.empty()
                     st.error(f"File analysis failed: {exc}")
@@ -368,11 +651,15 @@ with tab_text:
                     st.session_state.analysis_result = analysis
                     st.session_state.reference_label = "Pasted Transcript"
                     st.session_state.generated_script = ""
+                    st.session_state.voiceover_wav = None
+                    st.session_state.video_prompts = ""
+                    st.session_state.rendered_clips = []
+                    st.session_state.final_video_bytes = None
                 except Exception as exc:
                     status.empty()
                     st.error(f"Analysis failed: {exc}")
 
-# --- Display Step 1 Output ---
+# --- Display Step 1 Output & Step 2 ---
 if st.session_state.analysis_result:
     st.success(f"Blueprint ready for: **{st.session_state.reference_label}**")
     with st.expander("📊 Reference Video Structure & Style Blueprint", expanded=True):
@@ -387,11 +674,13 @@ if st.session_state.analysis_result:
     # --- STEP 2: GENERATE SIMILAR SCRIPT ---
     st.divider()
     st.header("Step 2: Create a Similar Video in Your Script")
-    st.caption("Paste your own topic, idea, or rough draft below. The AI will rewrite or build it into a full script matching the reference video's exact structure and style.")
+    st.caption(
+        "Paste your own topic, idea, or rough draft below. The AI will build a full script matching the reference video's exact structure and style."
+    )
 
     user_topic_or_script = st.text_area(
         "Your Topic, Idea, or Rough Draft Script",
-        height=180,
+        height=160,
         placeholder="Example: '3 AI tools that save students 5 hours a week' — OR paste your rough script here to transform it into the reference video's style...",
     )
 
@@ -435,6 +724,11 @@ if st.session_state.analysis_result:
                     generated = generate_with_fallback(script_prompt, selected_model, status2)
                     status2.empty()
                     st.session_state.generated_script = generated
+                    st.session_state.voiceover_text = ""
+                    st.session_state.voiceover_wav = None
+                    st.session_state.video_prompts = ""
+                    st.session_state.rendered_clips = []
+                    st.session_state.final_video_bytes = None
                 except Exception as exc:
                     status2.empty()
                     st.error(f"Script generation failed: {exc}")
@@ -457,3 +751,250 @@ if st.session_state.analysis_result:
                 file_name="generated_video_script.txt",
                 mime="text/plain",
             )
+
+# --- STEP 3: PRODUCTION STUDIO (VOICEOVER + IN-APP VIDEO RENDERING + PROMPTS) ---
+st.divider()
+st.header("Step 3: Production Studio (Voiceover & In-App Video Generator)")
+st.caption("Generate your AI voiceover and render MP4 video clips directly inside this app — no external tools required.")
+
+tab_vo, tab_render, tab_vp = st.tabs(
+    ["🎙️ AI Voiceover Generator", "🎬 Render Video in App (MP4)", "📋 Export Video Prompts"]
+)
+
+with tab_vo:
+    if st.session_state.generated_script and not st.session_state.voiceover_text:
+        if st.button("🪄 Extract Spoken Lines from My Script", key="btn_extract_spoken"):
+            with st.spinner("Extracting clean spoken narration..."):
+                try:
+                    extract_prompt = (
+                        "Extract ONLY the spoken narration lines from the video script below, in exact order, "
+                        "removing all timestamps, headings, and visual/B-roll directions. Output plain spoken paragraphs only.\n\n"
+                        f"{st.session_state.generated_script}"
+                    )
+                    st.session_state.voiceover_text = generate_with_fallback(extract_prompt, selected_model)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not extract spoken lines: {exc}")
+
+    vo_input = st.text_area(
+        "Voiceover Text (spoken words only)",
+        value=st.session_state.voiceover_text,
+        height=160,
+        placeholder="Click 'Extract Spoken Lines from My Script' above, or paste any narration text here...",
+    )
+    st.session_state.voiceover_text = vo_input
+
+    vo_col1, vo_col2, vo_col3 = st.columns(3)
+    with vo_col1:
+        selected_voice = st.selectbox("Voice", TTS_VOICES, index=0)
+    with vo_col2:
+        selected_tts_model = st.selectbox("TTS Quality", TTS_MODEL_CHAIN, index=0)
+    with vo_col3:
+        voice_style = st.text_input(
+            "Delivery Style",
+            value="energetic, natural, conversational creator",
+            placeholder="e.g., calm documentary, excited, dramatic",
+        )
+
+    if st.button("🎙️ Generate AI Voiceover", type="primary", key="btn_gen_vo"):
+        if len(vo_input.strip()) < 5:
+            st.warning("Please enter or extract voiceover text first.")
+        else:
+            vo_status = st.empty()
+            with st.spinner("Generating studio voiceover audio..."):
+                try:
+                    wav_data = generate_tts_audio(
+                        text=vo_input,
+                        voice_name=selected_voice,
+                        style_note=voice_style,
+                        primary_tts_model=selected_tts_model,
+                        status_box=vo_status,
+                    )
+                    vo_status.empty()
+                    st.session_state.voiceover_wav = wav_data
+                except Exception as exc:
+                    vo_status.empty()
+                    st.error(str(exc))
+
+    if st.session_state.voiceover_wav:
+        st.audio(st.session_state.voiceover_wav, format="audio/wav")
+        st.download_button(
+            label="⬇️ Download Voiceover (.wav)",
+            data=st.session_state.voiceover_wav,
+            file_name="ai_voiceover.wav",
+            mime="audio/wav",
+        )
+
+with tab_render:
+    st.info(
+        "Renders MP4 clips directly inside this app using Google's Gemini Omni 1.2 Flash or Veo 3.1 API "
+        "(requires a Gemini API key with billing enabled)."
+    )
+
+    vr_col1, vr_col2, vr_col3 = st.columns(3)
+    with vr_col1:
+        video_engine = st.selectbox("Video Engine", VIDEO_ENGINES, index=0)
+    with vr_col2:
+        render_ar = st.selectbox("Aspect Ratio", ["9:16", "16:9"], index=0)
+    with vr_col3:
+        render_style = st.selectbox(
+            "Visual Style",
+            ["Cinematic Realistic", "Fast-Paced Creator / Vlog", "3D Motion Graphics / Explainer", "Minimalist Aesthetic"],
+            key="render_style_select",
+        )
+
+    vr_col4, vr_col5 = st.columns(2)
+    with vr_col4:
+        num_scenes = st.slider("Number of Scenes to Render & Stitch", min_value=1, max_value=6, value=3)
+    with vr_col5:
+        max_clip_sec = 10 if "Omni" in video_engine else 6
+        clip_sec = st.slider(
+            "Seconds per Scene",
+            min_value=5,
+            max_value=15 if "Omni" in video_engine else 8,
+            value=max_clip_sec,
+        )
+
+    use_vo_overlay = st.checkbox(
+        "Overlay my generated AI Voiceover (.wav) onto the final stitched video",
+        value=bool(st.session_state.voiceover_wav),
+        disabled=not bool(st.session_state.voiceover_wav),
+    )
+
+    render_source_text = st.text_area(
+        "Script or Custom Video Idea to Render",
+        value=st.session_state.generated_script,
+        height=130,
+        placeholder="Generate a script in Step 2 (auto-filled here), or type a visual description to render directly...",
+    )
+
+    if st.button("🎬 Render & Stitch Video Now", type="primary", key="btn_render_video"):
+        if len(render_source_text.strip()) < 10:
+            st.warning("Please generate a script in Step 2 or enter a description first.")
+        else:
+            r_status = st.empty()
+            try:
+                with st.spinner("Planning scenes from your script..."):
+                    scenes = extract_scene_prompts_json(
+                        script_text=render_source_text.strip(),
+                        visual_style=render_style,
+                        aspect_code=render_ar,
+                        num_clips=num_scenes,
+                        primary_model=selected_model,
+                    )
+
+                rendered = []
+                progress = st.progress(0)
+                for idx, scene in enumerate(scenes):
+                    r_status.info(f"Rendering {scene['title']} ({idx + 1}/{len(scenes)})...")
+                    clip_bytes = render_single_video_clip(
+                        prompt_text=scene["prompt"],
+                        engine_choice=video_engine,
+                        aspect_code=render_ar,
+                        clip_seconds=clip_sec,
+                        status_box=r_status,
+                    )
+                    rendered.append({"title": scene["title"], "prompt": scene["prompt"], "bytes": clip_bytes})
+                    progress.progress((idx + 1) / len(scenes))
+
+                st.session_state.rendered_clips = rendered
+
+                if len(rendered) > 1 or (use_vo_overlay and st.session_state.voiceover_wav):
+                    r_status.info("Stitching scenes together with FFmpeg...")
+                    st.session_state.final_video_bytes = stitch_clips_ffmpeg(
+                        [c["bytes"] for c in rendered],
+                        voiceover_wav=st.session_state.voiceover_wav if use_vo_overlay else None,
+                    )
+                else:
+                    st.session_state.final_video_bytes = rendered[0]["bytes"]
+
+                r_status.empty()
+                st.success("Your video is ready!")
+            except Exception as exc:
+                r_status.empty()
+                err_msg = str(exc)
+                if any(k in err_msg.lower() for k in ("billing", "permission", "403", "404", "not found", "quota")):
+                    st.error(
+                        f"Video rendering error: {err_msg}\n\n"
+                        "Note: Direct MP4 generation (`gemini-omni-1.2-flash` / `veo-3.1`) requires a **paid/billed Google AI Studio project** (not available on the free tier)."
+                    )
+                else:
+                    st.error(f"Video rendering failed: {err_msg}")
+
+    if st.session_state.final_video_bytes:
+        st.subheader("🎞️ Final Stitched Video")
+        st.video(st.session_state.final_video_bytes)
+        st.download_button(
+            label="⬇️ Download Final Video (.mp4)",
+            data=st.session_state.final_video_bytes,
+            file_name="final_ai_video.mp4",
+            mime="video/mp4",
+        )
+
+    if len(st.session_state.rendered_clips) > 1:
+        with st.expander("Individual Scene Clips"):
+            for i, clip in enumerate(st.session_state.rendered_clips):
+                st.markdown(f"**{clip['title']}** — _{clip['prompt']}_")
+                st.video(clip["bytes"])
+                st.download_button(
+                    label=f"⬇️ Download Clip {i + 1} (.mp4)",
+                    data=clip["bytes"],
+                    file_name=f"scene_{i + 1}.mp4",
+                    mime="video/mp4",
+                    key=f"dl_clip_{i}",
+                )
+
+with tab_vp:
+    vp_source = st.text_area(
+        "Script to Convert into Video Prompts",
+        value=st.session_state.generated_script,
+        height=160,
+        placeholder="Generate a script in Step 2 (it auto-fills here), or paste any script...",
+    )
+
+    vp_col1, vp_col2, vp_col3 = st.columns(3)
+    with vp_col1:
+        target_tool = st.selectbox(
+            "Target Video Generator",
+            ["Veo / Gemini Omni", "Sora / Runway / Kling", "Stock B-Roll Search & Shot List"],
+        )
+    with vp_col2:
+        aspect_ratio = st.selectbox(
+            "Aspect Ratio",
+            ["9:16 (Shorts / Reels / TikTok)", "16:9 (YouTube Landscape)", "1:1 (Square)"],
+        )
+    with vp_col3:
+        visual_style = st.selectbox(
+            "Visual Style",
+            ["Cinematic Realistic", "Fast-Paced Creator / Vlog", "3D Motion Graphics / Explainer", "Minimalist Aesthetic"],
+            key="vp_style_select",
+        )
+
+    if st.button("📋 Generate Scene-by-Scene Video Prompts", type="primary", key="btn_gen_vp"):
+        if len(vp_source.strip()) < 20:
+            st.warning("Please generate or paste a script first.")
+        else:
+            vp_status = st.empty()
+            with st.spinner("Generating scene-by-scene AI video prompts..."):
+                try:
+                    vp_prompt = build_video_prompts_prompt(
+                        script_text=vp_source.strip(),
+                        target_tool=target_tool,
+                        aspect_ratio=aspect_ratio,
+                        visual_style=visual_style,
+                    )
+                    prompts_md = generate_with_fallback(vp_prompt, selected_model, vp_status)
+                    vp_status.empty()
+                    st.session_state.video_prompts = prompts_md
+                except Exception as exc:
+                    vp_status.empty()
+                    st.error(f"Video prompt generation failed: {exc}")
+
+    if st.session_state.video_prompts:
+        st.markdown(st.session_state.video_prompts)
+        st.download_button(
+            label="⬇️ Download Video Prompts (.md)",
+            data=st.session_state.video_prompts,
+            file_name="ai_video_prompts.md",
+            mime="text/markdown",
+        )
