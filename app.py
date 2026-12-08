@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -7,12 +8,14 @@ import subprocess
 import tempfile
 import time
 import wave
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
+import requests
 import streamlit as st
 import yt_dlp
 from google import genai
 from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
 from youtube_transcript_api import YouTubeTranscriptApi
 
 # --- Page Config ---
@@ -24,13 +27,13 @@ st.set_page_config(
 
 st.title("🎬 Video Structure Analyzer & Script Studio")
 st.caption(
-    "Analyze any reference video's structure, hooks, pacing, and style — then generate a matching script, AI voiceover, and rendered MP4 video right inside this app."
+    "Analyze any reference video's structure, hooks, pacing, and style — then generate a matching script, AI voiceover, and rendered MP4 video for free inside this app."
 )
 
 # --- Model Configuration ---
 MODEL_CHAIN = [
-    "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
 ]
@@ -51,8 +54,9 @@ TTS_VOICES = [
 ]
 
 VIDEO_ENGINES = [
-    "Gemini Omni 1.2 Flash (3–15s clips + native audio)",
-    "Veo 3.1 Fast (5–8s clips)",
+    "Free AI Video (AI Images + Motion + Voiceover — $0)",
+    "Gemini Omni 1.2 Flash (Paid API — 3–15s clips + native audio)",
+    "Veo 3.1 Fast (Paid API — 5–8s clips)",
 ]
 
 MIME_TYPES = {
@@ -106,7 +110,7 @@ with st.sidebar:
         "**3-Step Workflow:**\n"
         "1. **Analyze** a reference video (link, file, or transcript).\n"
         "2. **Generate** a matching script on your own topic.\n"
-        "3. **Produce** AI voiceover audio, video prompts, or rendered MP4 clips."
+        "3. **Produce** free AI voiceover + rendered MP4 video."
     )
 
 if not api_key:
@@ -167,20 +171,49 @@ def fetch_youtube_transcript_text(video_id: str) -> str:
     return "\n".join(lines)
 
 
-def generate_with_fallback(contents, primary_model: str, status_box=None) -> str:
-    ordered_models = [primary_model] + [m for m in MODEL_CHAIN if m != primary_model]
+def _call_model_with_timeout(model_name: str, contents, timeout_sec: int = 45, config=None) -> str:
+    def _run():
+        kwargs = {"model": model_name, "contents": contents}
+        if config is not None:
+            kwargs["config"] = config
+        resp = client.models.generate_content(**kwargs)
+        if not resp.text:
+            raise RuntimeError("Empty response returned by model.")
+        return resp.text
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_run)
+        try:
+            return future.result(timeout=timeout_sec)
+        except concurrent.futures.TimeoutError:
+            raise TimeoutError(f"Request to `{model_name}` timed out after {timeout_sec}s.")
+
+
+def generate_with_fallback(
+    contents,
+    primary_model: str,
+    status_box=None,
+    timeout_sec: int = 45,
+    max_models: int = 4,
+    config=None,
+) -> str:
+    ordered_models = ([primary_model] + [m for m in MODEL_CHAIN if m != primary_model])[:max_models]
     last_error = None
 
     for model_name in ordered_models:
         for attempt in range(2):
             try:
-                response = client.models.generate_content(
-                    model=model_name,
+                return _call_model_with_timeout(
+                    model_name=model_name,
                     contents=contents,
+                    timeout_sec=timeout_sec,
+                    config=config,
                 )
-                if response.text:
-                    return response.text
-                raise RuntimeError("Empty response returned by model.")
+            except TimeoutError as tex:
+                last_error = tex
+                if status_box and model_name != ordered_models[-1]:
+                    status_box.warning(f"`{model_name}` timed out ({timeout_sec}s). Trying next model...")
+                break
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
@@ -212,6 +245,13 @@ def ensure_wav_bytes(raw_audio: bytes) -> bytes:
     return buf.getvalue()
 
 
+def get_wav_duration_seconds(wav_bytes: bytes) -> float:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate()
+        return frames / float(rate) if rate else 0.0
+
+
 def generate_tts_audio(
     text: str,
     voice_name: str,
@@ -219,6 +259,7 @@ def generate_tts_audio(
     primary_tts_model: str,
     status_box=None,
 ) -> bytes:
+    tts_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
     ordered_models = [primary_tts_model] + [m for m in TTS_MODEL_CHAIN if m != primary_tts_model]
     last_error = None
 
@@ -250,7 +291,7 @@ def generate_tts_audio(
                 cfg_err = None
                 for cfg in configs_to_try:
                     try:
-                        response = client.models.generate_content(
+                        response = tts_client.models.generate_content(
                             model=model_name,
                             contents=tts_input,
                             config=cfg,
@@ -293,19 +334,79 @@ def generate_tts_audio(
     raise RuntimeError(f"Voiceover generation failed. Last error: {last_error}")
 
 
+def _make_fallback_card(width: int, height: int, title: str) -> Image.Image:
+    img = Image.new("RGB", (width, height), (20, 24, 38))
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        r = int(18 + 25 * (y / height))
+        g = int(22 + 30 * (y / height))
+        b = int(42 + 55 * (y / height))
+        draw.line([(0, y), (width, y)], fill=(r, g, b))
+    font = ImageFont.load_default()
+    draw.text((40, height // 2), title[:48], fill=(230, 235, 245), font=font)
+    return img
+
+
+def _fetch_free_scene_image(prompt_text: str, width: int, height: int, seed: int, title: str) -> Image.Image:
+    encoded = quote(f"{prompt_text}, high quality, cinematic, no text, no watermark")
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&nologo=true&seed={seed}"
+    try:
+        resp = requests.get(url, timeout=25)
+        if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
+            return Image.open(io.BytesIO(resp.content)).convert("RGB").resize((width, height))
+    except Exception:
+        pass
+    return _make_fallback_card(width, height, title)
+
+
+def _animate_image_to_mp4(img: Image.Image, duration_sec: float, width: int, height: int, idx: int) -> bytes:
+    fps = 24
+    total_frames = max(24, int(round(duration_sec * fps)))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        img_path = os.path.join(tmpdir, f"scene_{idx}.png")
+        out_path = os.path.join(tmpdir, f"scene_{idx}.mp4")
+        img.save(img_path, format="PNG")
+
+        # Smooth Ken Burns zoom-in using FFmpeg
+        vf_filter = (
+            f"scale={width * 2}:{height * 2},"
+            f"zoompan=z='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={total_frames}:s={width}x{height}:fps={fps}"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loop", "1", "-i", img_path,
+                "-vf", vf_filter, "-t", f"{duration_sec:.2f}",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", out_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
 def render_single_video_clip(
     prompt_text: str,
     engine_choice: str,
     aspect_code: str,
-    clip_seconds: int,
+    clip_seconds: float,
+    seed: int = 42,
+    title: str = "Scene",
     status_box=None,
 ) -> bytes:
-    """Render an MP4 clip directly via Gemini Omni 1.2 Flash or Veo 3.1."""
+    """Render an MP4 clip via Free AI Storyboard (Pollinations + FFmpeg), Gemini Omni, or Veo 3.1."""
+    if engine_choice.startswith("Free"):
+        w, h = (720, 1280) if aspect_code == "9:16" else (1280, 720)
+        img = _fetch_free_scene_image(prompt_text, w, h, seed, title)
+        return _animate_image_to_mp4(img, clip_seconds, w, h, seed)
+
     if "Omni" in engine_choice:
         omni_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         full_prompt = (
             f"{prompt_text.strip()} "
-            f"[Aspect ratio: {aspect_code}, duration: {clip_seconds} seconds, smooth cinematic motion, no watermarks]"
+            f"[Aspect ratio: {aspect_code}, duration: {int(clip_seconds)} seconds, smooth cinematic motion, no watermarks]"
         )
         interaction = omni_client.interactions.create(
             model="gemini-omni-1.2-flash",
@@ -319,8 +420,7 @@ def render_single_video_clip(
             return data
         raise RuntimeError("Gemini Omni did not return video data.")
 
-    # Veo 3.1 Fast fallback/option
-    veo_duration = max(5, min(8, clip_seconds))
+    veo_duration = max(5, min(8, int(clip_seconds)))
     operation = client.models.generate_videos(
         model="veo-3.1-fast-generate-001",
         prompt=prompt_text.strip(),
@@ -363,7 +463,7 @@ def stitch_clips_ffmpeg(clips_bytes: list[bytes], voiceover_wav: bytes | None = 
         subprocess.run(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", merged_video,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", merged_video,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
@@ -399,11 +499,11 @@ def extract_scene_prompts_json(
     num_clips: int,
     primary_model: str,
 ) -> list[dict]:
-    prompt = f"""Convert the script below into exactly {num_clips} sequential video scenes for AI video generation.
+    prompt = f"""Convert the script below into exactly {num_clips} sequential video scenes for AI visual generation.
 Return ONLY a valid JSON array of objects, with no markdown fences or extra text.
 Each object must have:
 - "title": short scene label (e.g., "Scene 1: Hook")
-- "prompt": detailed visual prompt for {visual_style} style in {aspect_code} framing (subject, action, camera movement, lighting, clean composition, no text overlays or watermarks)
+- "prompt": detailed English visual prompt for {visual_style} style in {aspect_code} framing (subject, action, lighting, clean composition, no text or watermarks)
 
 Script:
 {script_text}"""
@@ -419,7 +519,10 @@ def upload_and_wait(file_path: str, mime_type: str, status_box=None):
     if status_box:
         status_box.info("Uploading media to Gemini for multimodal analysis...")
     uploaded = client.files.upload(file=file_path, config={"mime_type": mime_type})
+    deadline = time.time() + 90
     while not uploaded.state or uploaded.state.name == "PROCESSING":
+        if time.time() > deadline:
+            raise TimeoutError("Media processing on Gemini timed out after 90s.")
         time.sleep(3)
         uploaded = client.files.get(name=uploaded.name)
     if uploaded.state.name == "FAILED":
@@ -434,6 +537,7 @@ def download_non_youtube_media(url: str, tmpdir: str) -> tuple[str, str]:
         "outtmpl": out_template,
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 20,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -545,25 +649,33 @@ with tab_link:
             st.warning("Please paste a video URL first.")
         else:
             status = st.empty()
-            with st.spinner("Analyzing video..."):
+            with st.spinner("Analyzing video (max 30s per step)..."):
                 try:
                     yt_url = normalize_youtube_url(url_input)
                     if yt_url:
-                        status.info("Sending YouTube video directly to Gemini (bypasses server download blocks)...")
+                        status.info("Analyzing YouTube video with Gemini (25s timeout, auto-fallback to captions)...")
                         try:
                             contents = [
                                 types.Part.from_uri(file_uri=yt_url, mime_type="video/mp4"),
                                 ANALYSIS_PROMPT,
                             ]
-                            analysis = generate_with_fallback(contents, selected_model, status)
+                            fast_cfg = types.GenerateContentConfig(media_resolution="MEDIA_RESOLUTION_LOW")
+                            analysis = generate_with_fallback(
+                                contents,
+                                selected_model,
+                                status_box=status,
+                                timeout_sec=25,
+                                max_models=2,
+                                config=fast_cfg,
+                            )
                         except Exception as yt_err:
-                            status.warning(f"Direct YouTube video mode failed ({yt_err}). Trying transcript fallback...")
+                            status.warning(f"Direct YouTube video timed out or unavailable ({yt_err}). Fetching captions...")
                             vid = extract_youtube_id(url_input)
                             transcript_text = fetch_youtube_transcript_text(vid)
                             if len(transcript_text) < 40:
                                 raise RuntimeError("Transcript too short or unavailable.")
                             contents = f"{ANALYSIS_PROMPT}\n\nTranscript:\n{transcript_text}"
-                            analysis = generate_with_fallback(contents, selected_model, status)
+                            analysis = generate_with_fallback(contents, selected_model, status_box=status, timeout_sec=35)
                     else:
                         status.info("Downloading media from link...")
                         with tempfile.TemporaryDirectory() as tmpdir:
@@ -571,7 +683,12 @@ with tab_link:
                             gemini_file = upload_and_wait(media_path, mime_type, status)
                             try:
                                 status.info("Analyzing video structure & style...")
-                                analysis = generate_with_fallback([gemini_file, ANALYSIS_PROMPT], selected_model, status)
+                                analysis = generate_with_fallback(
+                                    [gemini_file, ANALYSIS_PROMPT],
+                                    selected_model,
+                                    status_box=status,
+                                    timeout_sec=45,
+                                )
                             finally:
                                 try:
                                     client.files.delete(name=gemini_file.name)
@@ -590,7 +707,7 @@ with tab_link:
                     status.empty()
                     st.error(
                         f"Could not analyze this link: {exc}\n\n"
-                        "Tip: If the video is private or blocked by the platform, download it and use the **Upload** tab, or paste its transcript in the **Paste Transcript** tab."
+                        "Tip: If the video has no captions or is blocked, download it and use the **Upload** tab, or paste its transcript in the **Paste Transcript** tab."
                     )
 
 with tab_upload:
@@ -613,7 +730,12 @@ with tab_upload:
                         gemini_file = upload_and_wait(file_path, mime_type, status)
                         try:
                             status.info("Analyzing video structure & style...")
-                            analysis = generate_with_fallback([gemini_file, ANALYSIS_PROMPT], selected_model, status)
+                            analysis = generate_with_fallback(
+                                [gemini_file, ANALYSIS_PROMPT],
+                                selected_model,
+                                status_box=status,
+                                timeout_sec=45,
+                            )
                         finally:
                             try:
                                 client.files.delete(name=gemini_file.name)
@@ -646,7 +768,7 @@ with tab_text:
             with st.spinner("Analyzing transcript structure..."):
                 try:
                     contents = f"{ANALYSIS_PROMPT}\n\nTranscript:\n{pasted_transcript.strip()}"
-                    analysis = generate_with_fallback(contents, selected_model, status)
+                    analysis = generate_with_fallback(contents, selected_model, status_box=status, timeout_sec=35)
                     status.empty()
                     st.session_state.analysis_result = analysis
                     st.session_state.reference_label = "Pasted Transcript"
@@ -721,7 +843,7 @@ if st.session_state.analysis_result:
                         language=language,
                         extra_notes=extra_notes,
                     )
-                    generated = generate_with_fallback(script_prompt, selected_model, status2)
+                    generated = generate_with_fallback(script_prompt, selected_model, status_box=status2, timeout_sec=45)
                     status2.empty()
                     st.session_state.generated_script = generated
                     st.session_state.voiceover_text = ""
@@ -752,10 +874,10 @@ if st.session_state.analysis_result:
                 mime="text/plain",
             )
 
-# --- STEP 3: PRODUCTION STUDIO (VOICEOVER + IN-APP VIDEO RENDERING + PROMPTS) ---
+# --- STEP 3: PRODUCTION STUDIO (VOICEOVER + FREE IN-APP VIDEO + PROMPTS) ---
 st.divider()
 st.header("Step 3: Production Studio (Voiceover & In-App Video Generator)")
-st.caption("Generate your AI voiceover and render MP4 video clips directly inside this app — no external tools required.")
+st.caption("Generate your free AI voiceover and render a ready-to-post MP4 video directly inside this app.")
 
 tab_vo, tab_render, tab_vp = st.tabs(
     ["🎙️ AI Voiceover Generator", "🎬 Render Video in App (MP4)", "📋 Export Video Prompts"]
@@ -771,7 +893,7 @@ with tab_vo:
                         "removing all timestamps, headings, and visual/B-roll directions. Output plain spoken paragraphs only.\n\n"
                         f"{st.session_state.generated_script}"
                     )
-                    st.session_state.voiceover_text = generate_with_fallback(extract_prompt, selected_model)
+                    st.session_state.voiceover_text = generate_with_fallback(extract_prompt, selected_model, timeout_sec=30)
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Could not extract spoken lines: {exc}")
@@ -826,9 +948,8 @@ with tab_vo:
         )
 
 with tab_render:
-    st.info(
-        "Renders MP4 clips directly inside this app using Google's Gemini Omni 1.2 Flash or Veo 3.1 API "
-        "(requires a Gemini API key with billing enabled)."
+    st.success(
+        "**Free AI Video Mode** is selected by default: it generates custom AI scene images, animates them with smooth Ken Burns zoom motion via FFmpeg, and syncs them with your AI Voiceover—**$0 cost**."
     )
 
     vr_col1, vr_col2, vr_col3 = st.columns(3)
@@ -845,18 +966,17 @@ with tab_render:
 
     vr_col4, vr_col5 = st.columns(2)
     with vr_col4:
-        num_scenes = st.slider("Number of Scenes to Render & Stitch", min_value=1, max_value=6, value=3)
+        num_scenes = st.slider("Number of Scenes to Render & Stitch", min_value=2, max_value=8, value=5)
     with vr_col5:
-        max_clip_sec = 10 if "Omni" in video_engine else 6
         clip_sec = st.slider(
-            "Seconds per Scene",
-            min_value=5,
-            max_value=15 if "Omni" in video_engine else 8,
-            value=max_clip_sec,
+            "Seconds per Scene (auto-matches voiceover length if enabled)",
+            min_value=4,
+            max_value=15,
+            value=6,
         )
 
     use_vo_overlay = st.checkbox(
-        "Overlay my generated AI Voiceover (.wav) onto the final stitched video",
+        "Sync & overlay my generated AI Voiceover (.wav) onto the video",
         value=bool(st.session_state.voiceover_wav),
         disabled=not bool(st.session_state.voiceover_wav),
     )
@@ -883,6 +1003,12 @@ with tab_render:
                         primary_model=selected_model,
                     )
 
+                per_scene_sec = float(clip_sec)
+                if video_engine.startswith("Free") and use_vo_overlay and st.session_state.voiceover_wav:
+                    vo_len = get_wav_duration_seconds(st.session_state.voiceover_wav)
+                    if vo_len > 1.0:
+                        per_scene_sec = max(3.0, vo_len / len(scenes))
+
                 rendered = []
                 progress = st.progress(0)
                 for idx, scene in enumerate(scenes):
@@ -891,7 +1017,9 @@ with tab_render:
                         prompt_text=scene["prompt"],
                         engine_choice=video_engine,
                         aspect_code=render_ar,
-                        clip_seconds=clip_sec,
+                        clip_seconds=per_scene_sec,
+                        seed=100 + idx,
+                        title=scene["title"],
                         status_box=r_status,
                     )
                     rendered.append({"title": scene["title"], "prompt": scene["prompt"], "bytes": clip_bytes})
@@ -899,14 +1027,11 @@ with tab_render:
 
                 st.session_state.rendered_clips = rendered
 
-                if len(rendered) > 1 or (use_vo_overlay and st.session_state.voiceover_wav):
-                    r_status.info("Stitching scenes together with FFmpeg...")
-                    st.session_state.final_video_bytes = stitch_clips_ffmpeg(
-                        [c["bytes"] for c in rendered],
-                        voiceover_wav=st.session_state.voiceover_wav if use_vo_overlay else None,
-                    )
-                else:
-                    st.session_state.final_video_bytes = rendered[0]["bytes"]
+                r_status.info("Stitching scenes together with FFmpeg...")
+                st.session_state.final_video_bytes = stitch_clips_ffmpeg(
+                    [c["bytes"] for c in rendered],
+                    voiceover_wav=st.session_state.voiceover_wav if use_vo_overlay else None,
+                )
 
                 r_status.empty()
                 st.success("Your video is ready!")
@@ -915,8 +1040,8 @@ with tab_render:
                 err_msg = str(exc)
                 if any(k in err_msg.lower() for k in ("billing", "permission", "403", "404", "not found", "quota")):
                     st.error(
-                        f"Video rendering error: {err_msg}\n\n"
-                        "Note: Direct MP4 generation (`gemini-omni-1.2-flash` / `veo-3.1`) requires a **paid/billed Google AI Studio project** (not available on the free tier)."
+                        f"Paid API error: {err_msg}\n\n"
+                        "Switch **Video Engine** to **Free AI Video (AI Images + Motion + Voiceover — $0)** to render for free!"
                     )
                 else:
                     st.error(f"Video rendering failed: {err_msg}")
@@ -983,7 +1108,7 @@ with tab_vp:
                         aspect_ratio=aspect_ratio,
                         visual_style=visual_style,
                     )
-                    prompts_md = generate_with_fallback(vp_prompt, selected_model, vp_status)
+                    prompts_md = generate_with_fallback(vp_prompt, selected_model, status_box=vp_status, timeout_sec=35)
                     vp_status.empty()
                     st.session_state.video_prompts = prompts_md
                 except Exception as exc:
