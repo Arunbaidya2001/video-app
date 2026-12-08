@@ -263,10 +263,14 @@ def generate_tts_audio(
     ordered_models = [primary_tts_model] + [m for m in TTS_MODEL_CHAIN if m != primary_tts_model]
     last_error = None
 
+    clean_text = text.strip()
     if style_note.strip():
-        tts_input = f"Read the following script aloud in a {style_note.strip()} tone. Output only the spoken words:\n\n{text.strip()}"
+        tts_contents_options = [
+            [{"role": "user", "parts": [{"text": clean_text, "speech_metadata": {"style": style_note.strip()}}]}],
+            clean_text,
+        ]
     else:
-        tts_input = text.strip()
+        tts_contents_options = [clean_text]
 
     for model_name in ordered_models:
         for attempt in range(2):
@@ -289,18 +293,21 @@ def generate_tts_audio(
                 ]
                 response = None
                 cfg_err = None
-                for cfg in configs_to_try:
-                    try:
-                        response = tts_client.models.generate_content(
-                            model=model_name,
-                            contents=tts_input,
-                            config=cfg,
-                        )
+                for tts_contents in tts_contents_options:
+                    for cfg in configs_to_try:
+                        try:
+                            response = tts_client.models.generate_content(
+                                model=model_name,
+                                contents=tts_contents,
+                                config=cfg,
+                            )
+                            break
+                        except Exception as inner_exc:
+                            cfg_err = inner_exc
+                            if "503" in str(inner_exc) or "429" in str(inner_exc):
+                                raise inner_exc
+                    if response is not None:
                         break
-                    except Exception as inner_exc:
-                        cfg_err = inner_exc
-                        if "503" in str(inner_exc) or "429" in str(inner_exc):
-                            raise inner_exc
 
                 if response is None:
                     raise cfg_err or RuntimeError("TTS request failed.")
@@ -335,27 +342,53 @@ def generate_tts_audio(
 
 
 def _make_fallback_card(width: int, height: int, title: str) -> Image.Image:
-    img = Image.new("RGB", (width, height), (20, 24, 38))
+    img = Image.new("RGB", (width, height), (18, 22, 36))
     draw = ImageDraw.Draw(img)
     for y in range(height):
-        r = int(18 + 25 * (y / height))
-        g = int(22 + 30 * (y / height))
-        b = int(42 + 55 * (y / height))
+        r = int(16 + 24 * (y / height))
+        g = int(20 + 28 * (y / height))
+        b = int(38 + 52 * (y / height))
         draw.line([(0, y), (width, y)], fill=(r, g, b))
-    font = ImageFont.load_default()
-    draw.text((40, height // 2), title[:48], fill=(230, 235, 245), font=font)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size=42)
+    except Exception:
+        font = ImageFont.load_default()
+    words = title.split()
+    lines, cur = [], ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        if len(test) > 22 and cur:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = test
+    if cur:
+        lines.append(cur)
+    y_start = height // 2 - (len(lines) * 56) // 2
+    for idx, line in enumerate(lines):
+        draw.text((60, y_start + idx * 56), line, fill=(240, 244, 255), font=font)
     return img
 
 
 def _fetch_free_scene_image(prompt_text: str, width: int, height: int, seed: int, title: str) -> Image.Image:
     encoded = quote(f"{prompt_text}, high quality, cinematic, no text, no watermark")
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&nologo=true&seed={seed}"
-    try:
-        resp = requests.get(url, timeout=25)
-        if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
-            return Image.open(io.BytesIO(resp.content)).convert("RGB").resize((width, height))
-    except Exception:
-        pass
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width={width}&height={height}&model=flux&nologo=true&private=true&seed={seed}"
+    )
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, headers=headers, timeout=35)
+            if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
+                img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                # Trim small bottom corner badge if present and resize cleanly
+                if img.height > 200:
+                    img = img.crop((0, 0, img.width, int(img.height * 0.94)))
+                return img.resize((width, height))
+        except Exception:
+            pass
+        time.sleep(2.5 * (attempt + 1))
     return _make_fallback_card(width, height, title)
 
 
@@ -503,7 +536,7 @@ def extract_scene_prompts_json(
 Return ONLY a valid JSON array of objects, with no markdown fences or extra text.
 Each object must have:
 - "title": short scene label (e.g., "Scene 1: Hook")
-- "prompt": detailed English visual prompt for {visual_style} style in {aspect_code} framing (subject, action, lighting, clean composition, no text or watermarks)
+- "prompt": detailed literal English visual prompt for {visual_style} style in {aspect_code} framing. Be 100% explicit about the exact species/subject (e.g., "3D Pixar-style cute tiny red ant wearing a bridal veil" — never vague metaphors that look human), action, setting, lighting, clean composition, no text or watermarks
 
 Script:
 {script_text}"""
@@ -1013,6 +1046,8 @@ with tab_render:
                 progress = st.progress(0)
                 for idx, scene in enumerate(scenes):
                     r_status.info(f"Rendering {scene['title']} ({idx + 1}/{len(scenes)})...")
+                    if video_engine.startswith("Free") and idx > 0:
+                        time.sleep(2)
                     clip_bytes = render_single_video_clip(
                         prompt_text=scene["prompt"],
                         engine_choice=video_engine,
