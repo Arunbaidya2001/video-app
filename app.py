@@ -370,25 +370,91 @@ def _make_fallback_card(width: int, height: int, title: str) -> Image.Image:
     return img
 
 
-def _fetch_free_scene_image(prompt_text: str, width: int, height: int, seed: int, title: str) -> Image.Image:
+def _crop_to_aspect(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    src_ratio = img.width / img.height
+    tgt_ratio = target_w / target_h
+    if src_ratio > tgt_ratio:
+        new_w = int(img.height * tgt_ratio)
+        left = (img.width - new_w) // 2
+        img = img.crop((left, 0, left + new_w, img.height))
+    elif src_ratio < tgt_ratio:
+        new_h = int(img.width / tgt_ratio)
+        top = (img.height - new_h) // 2
+        img = img.crop((0, top, img.width, top + new_h))
+    return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+def _fetch_wikimedia_image(keywords: str, width: int, height: int) -> Image.Image | None:
+    if not keywords.strip():
+        return None
+    try:
+        api_url = "https://commons.wikimedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": 6,
+            "gsrsearch": keywords.strip(),
+            "gsrlimit": 6,
+            "prop": "imageinfo",
+            "iiprop": "url|mime",
+            "iiurlwidth": 1080,
+            "format": "json",
+        }
+        headers = {"User-Agent": "VideoStructureStudio/1.0 (https://streamlit.app)"}
+        resp = requests.get(api_url, params=params, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return None
+        pages = resp.json().get("query", {}).get("pages", {})
+        for page in pages.values():
+            info_list = page.get("imageinfo", [])
+            if not info_list:
+                continue
+            info = info_list[0]
+            if info.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
+                continue
+            img_url = info.get("thumburl") or info.get("url")
+            if not img_url:
+                continue
+            img_resp = requests.get(img_url, headers=headers, timeout=15)
+            if img_resp.status_code == 200:
+                img = Image.open(io.BytesIO(img_resp.content)).convert("RGB")
+                return _crop_to_aspect(img, width, height)
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_free_scene_image(
+    prompt_text: str,
+    width: int,
+    height: int,
+    seed: int,
+    title: str,
+    keywords: str = "",
+) -> Image.Image:
     encoded = quote(f"{prompt_text}, high quality, cinematic, no text, no watermark")
     url = (
         f"https://image.pollinations.ai/prompt/{encoded}"
         f"?width={width}&height={height}&model=flux&nologo=true&private=true&seed={seed}"
     )
     headers = {"User-Agent": "Mozilla/5.0"}
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            resp = requests.get(url, headers=headers, timeout=35)
+            resp = requests.get(url, headers=headers, timeout=30)
             if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
                 img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-                # Trim small bottom corner badge if present and resize cleanly
                 if img.height > 200:
                     img = img.crop((0, 0, img.width, int(img.height * 0.94)))
-                return img.resize((width, height))
+                return _crop_to_aspect(img, width, height)
         except Exception:
             pass
-        time.sleep(2.5 * (attempt + 1))
+        time.sleep(3 * (attempt + 1))
+
+    # Fallback: Free Wikimedia Commons image search (never rate-limits Streamlit Cloud)
+    wiki_img = _fetch_wikimedia_image(keywords or title, width, height)
+    if wiki_img is not None:
+        return wiki_img
+
     return _make_fallback_card(width, height, title)
 
 
@@ -427,12 +493,17 @@ def render_single_video_clip(
     clip_seconds: float,
     seed: int = 42,
     title: str = "Scene",
+    keywords: str = "",
+    custom_image: Image.Image | None = None,
     status_box=None,
 ) -> bytes:
-    """Render an MP4 clip via Free AI Storyboard (Pollinations + FFmpeg), Gemini Omni, or Veo 3.1."""
+    """Render an MP4 clip via Free AI Storyboard (Custom/Pollinations/Wikimedia + FFmpeg), Gemini Omni, or Veo 3.1."""
     if engine_choice.startswith("Free"):
         w, h = (720, 1280) if aspect_code == "9:16" else (1280, 720)
-        img = _fetch_free_scene_image(prompt_text, w, h, seed, title)
+        if custom_image is not None:
+            img = _crop_to_aspect(custom_image.convert("RGB"), w, h)
+        else:
+            img = _fetch_free_scene_image(prompt_text, w, h, seed, title, keywords=keywords)
         return _animate_image_to_mp4(img, clip_seconds, w, h, seed)
 
     if "Omni" in engine_choice:
@@ -536,7 +607,8 @@ def extract_scene_prompts_json(
 Return ONLY a valid JSON array of objects, with no markdown fences or extra text.
 Each object must have:
 - "title": short scene label (e.g., "Scene 1: Hook")
-- "prompt": detailed literal English visual prompt for {visual_style} style in {aspect_code} framing. Be 100% explicit about the exact species/subject (e.g., "3D Pixar-style cute tiny red ant wearing a bridal veil" — never vague metaphors that look human), action, setting, lighting, clean composition, no text or watermarks
+- "keywords": 2 to 3 simple English search keywords for stock image fallback (e.g., "red ant leaf", "baby elephant jungle", "indian wedding flowers")
+- "prompt": detailed literal English visual prompt for {visual_style} style in {aspect_code} framing. Be 100% explicit about the exact species/subject (e.g., "3D Pixar-style cute tiny red ant insect wearing a bridal veil, macro wildlife" — never vague metaphors that look human), action, setting, lighting, clean composition, no text or watermarks
 
 Script:
 {script_text}"""
@@ -1014,6 +1086,13 @@ with tab_render:
         disabled=not bool(st.session_state.voiceover_wav),
     )
 
+    custom_scene_uploads = st.file_uploader(
+        "Optional: Upload Your Own Scene Images (used in order instead of auto-fetched images)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="custom_scene_imgs",
+    )
+
     render_source_text = st.text_area(
         "Script or Custom Video Idea to Render",
         value=st.session_state.generated_script,
@@ -1044,10 +1123,19 @@ with tab_render:
 
                 rendered = []
                 progress = st.progress(0)
+                custom_imgs = []
+                if custom_scene_uploads:
+                    for up in custom_scene_uploads:
+                        try:
+                            custom_imgs.append(Image.open(up))
+                        except Exception:
+                            pass
+
                 for idx, scene in enumerate(scenes):
                     r_status.info(f"Rendering {scene['title']} ({idx + 1}/{len(scenes)})...")
-                    if video_engine.startswith("Free") and idx > 0:
-                        time.sleep(2)
+                    if video_engine.startswith("Free") and idx > 0 and not custom_imgs:
+                        time.sleep(3)
+                    c_img = custom_imgs[idx] if idx < len(custom_imgs) else None
                     clip_bytes = render_single_video_clip(
                         prompt_text=scene["prompt"],
                         engine_choice=video_engine,
@@ -1055,6 +1143,8 @@ with tab_render:
                         clip_seconds=per_scene_sec,
                         seed=100 + idx,
                         title=scene["title"],
+                        keywords=scene.get("keywords", ""),
+                        custom_image=c_img,
                         status_box=r_status,
                     )
                     rendered.append({"title": scene["title"], "prompt": scene["prompt"], "bytes": clip_bytes})
