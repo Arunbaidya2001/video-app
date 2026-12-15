@@ -45,7 +45,6 @@ MIME_TYPES = {
     ".aac": "audio/aac",
 }
 
-
 # --- API Key & Client ---
 def get_api_key() -> str:
     try:
@@ -55,7 +54,6 @@ def get_api_key() -> str:
     except Exception:
         pass
     return os.environ.get("GEMINI_API_KEY", "")
-
 
 with st.sidebar:
     st.header("⚙️ Settings")
@@ -69,7 +67,7 @@ with st.sidebar:
             type="password",
             placeholder="AIza...",
             help="Add GEMINI_API_KEY to Streamlit Secrets for automatic login.",
-    )
+        )
 
     selected_model = st.selectbox(
         "Preferred Gemini Model",
@@ -104,7 +102,8 @@ if "generated_audio" not in st.session_state:
     st.session_state.generated_audio = ""
 if "generated_video" not in st.session_state:
     st.session_state.generated_video = ""
-
+if "youtube_cookies_path" not in st.session_state:
+    st.session_state.youtube_cookies_path = ""
 
 # --- Helpers ---
 def extract_youtube_id(url: str) -> str | None:
@@ -121,13 +120,11 @@ def extract_youtube_id(url: str) -> str | None:
             return match.group(2)
     return None
 
-
 def normalize_youtube_url(url: str) -> str | None:
     vid = extract_youtube_id(url)
     if vid:
         return f"https://www.youtube.com/watch?v={vid}"
     return None
-
 
 def fetch_youtube_transcript_text(video_id: str) -> str:
     ytt_api = YouTubeTranscriptApi()
@@ -141,7 +138,6 @@ def fetch_youtube_transcript_text(video_id: str) -> str:
         if text:
             lines.append(f"[{mins:02d}:{secs:02d}] {text}")
     return "\n".join(lines)
-
 
 def generate_with_fallback(contents, primary_model: str, status_box=None) -> str:
     ordered_models = [primary_model] + [m for m in MODEL_CHAIN if m != primary_model]
@@ -172,8 +168,7 @@ def generate_with_fallback(contents, primary_model: str, status_box=None) -> str
 
     raise RuntimeError(f"All models failed. Last error: {last_error}")
 
-
-def upload_and_wait(file_path: str, mime_type: str, status_box=None):
+def upload_and_wait(file_path: str, mime_type: str, status_box=None, cookie_param=""):
     if status_box:
         status_box.info("Uploading media to Gemini for multimodal analysis...")
     uploaded = client.files.upload(file=file_path, config={"mime_type": mime_type})
@@ -184,8 +179,7 @@ def upload_and_wait(file_path: str, mime_type: str, status_box=None):
         raise RuntimeError("Gemini failed to process this media file.")
     return uploaded
 
-
-def download_non_youtube_media(url: str, tmpdir: str) -> tuple[str, str]:
+def download_non_youtube_media(url: str, tmpdir: str, cookies_path: str = None) -> tuple[str, str]:
     out_template = os.path.join(tmpdir, "media.%(ext)s")
     ydl_opts = {
         "format": "best[filesize<200M][ext=mp4]/bestaudio/best",
@@ -199,6 +193,9 @@ def download_non_youtube_media(url: str, tmpdir: str) -> tuple[str, str]:
             )
         },
     }
+    if cookies_path and os.path.exists(cookies_path):
+        ydl_opts["cookiefile"] = cookies_path
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         downloaded_path = ydl.prepare_filename(info)
@@ -213,18 +210,11 @@ def download_non_youtube_media(url: str, tmpdir: str) -> tuple[str, str]:
     mime_type = MIME_TYPES.get(ext, "video/mp4")
     return downloaded_path, mime_type
 
-
 # --- TTS Functions (Free edge-tts) ---
 def generate_tts_edge_tts(script_text: str, voice: str, output_path: str, status_box=None) -> str:
-    """
-    Generate speech using Microsoft edge-tts (completely free, no API key needed).
-    Supported voices: en-US-JennyNeural, en-US-SaraNeural, en-GB-AliceNeural,
-                      hi-IN-KalpanaNeural,bn-IN-FatemaNeural, es-ES-ElenaNeural, etc.
-    """
     if status_box:
         status_box.info(f"Generating AI voice with edge-tts ({voice})...")
 
-    # Build the edge-tts command
     cmd = [
         "python", "-m", "edge_tts",
         "--text", script_text,
@@ -257,29 +247,21 @@ def generate_tts_edge_tts(script_text: str, voice: str, output_path: str, status
             status_box.error(f"edge-tts error: {str(e)}")
         return False
 
-
 def check_edge_tts_available() -> bool:
-    """Check if edge-tts module is available."""
     try:
         import edge_tts
         return True
     except ImportError:
         return False
 
-
 # --- Video Assembly Functions using FFmpeg ---
 def create_video_with_audio(audio_path: str, output_path: str,
                             background_color: str = "#000000",
                             waveform_color: str = "#ff0000",
                             status_box=None) -> str:
-    """
-    Create a video file from audio using FFmpeg.
-    Adds a simple visualizer waveform and title card.
-    """
     if status_box:
         status_box.info("Creating video with FFmpeg visualizer...")
 
-    # Get audio duration
     try:
         probe_cmd = [
             "ffprobe", "-v", "quiet",
@@ -295,12 +277,10 @@ def create_video_with_audio(audio_path: str, output_path: str,
     if duration <= 0:
         if status_box:
             status_box.warning("Could not determine audio duration")
-        duration = 30  # fallback
+        duration = 30
 
     width, height = 1280, 720
 
-    # FFmpeg filter to create waveform visualization
-    # We'll create a simple video with title and basic waveform
     filter_complex = (
         f"color=color={background_color}:d={duration}:s={width}x{height},"
         f"format=rgb24[background];"
@@ -345,15 +325,12 @@ def create_video_with_audio(audio_path: str, output_path: str,
             status_box.error(f"FFmpeg error: {str(e)}")
         return False
 
-
 def check_ffmpeg_available() -> bool:
-    """Check if FFmpeg is available."""
     try:
         result = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=5)
         return result.returncode == 0
     except Exception:
         return False
-
 
 # --- Script Prompt Builder ---
 def build_script_prompt(
@@ -400,6 +377,19 @@ with tab_link:
         "Paste Video URL",
         placeholder="https://www.youtube.com/watch?v=... or https://www.youtube.com/shorts/...",
     )
+    cookies_upload = st.file_uploader(
+        "Upload cookies.txt (optional - for YouTube authentication)",
+        type=["txt"],
+        help="Upload cookies.txt file to authenticate with YouTube. Skip if using direct Gemini URI or transcript method.",
+        key="link_cookies"
+    )
+
+    if cookies_upload:
+        with tempfile.NamedTemporaryFile(mode='wb', suffix='.txt', delete=False, dir="/tmp") as f:
+            f.write(cookies_upload.getbuffer())
+            st.session_state.youtube_cookies_path = f.name
+        st.success("Cookies uploaded successfully!")
+
     if st.button("Analyze Link", type="primary", key="btn_link"):
         if not url_input.strip():
             st.warning("Please paste a video URL first.")
@@ -408,35 +398,70 @@ with tab_link:
             with st.spinner("Analyzing video..."):
                 try:
                     yt_url = normalize_youtube_url(url_input)
+                    analysis = None
+
+                    # Strategy 1: Try Gemini direct URI (Google fetches YouTube, bypasses IP blocks)
                     if yt_url:
-                        status.info("Sending YouTube video directly to Gemini (bypasses server download blocks)...")
                         try:
+                            status.info("🎯 Trying Gemini direct video fetching (bypasses IP blocks)...")
                             contents = [
                                 types.Part.from_uri(file_uri=yt_url, mime_type="video/mp4"),
                                 ANALYSIS_PROMPT,
                             ]
                             analysis = generate_with_fallback(contents, selected_model, status)
-                        except Exception as yt_err:
-                            status.warning(f"Direct YouTube video mode failed ({yt_err}). Trying transcript fallback...")
+                            status.success("✅ Analyzed via Gemini direct video fetching")
+                        except Exception as e:
+                            status.warning(f"Gemini direct method failed: {e}")
+                            analysis = None
+
+                    # Strategy 2: Try downloading with yt-dlp (with cookies if available)
+                    if not analysis:
+                        try:
+                            status.info("📥 Downloading video with yt-dlp...")
+                            with tempfile.TemporaryDirectory() as tmpdir:
+                                cookies_path = st.session_state.get('youtube_cookies_path', '')
+                                media_path, mime_type = download_non_youtube_media(
+                                    url_input.strip(), tmpdir,
+                                    cookies_path=cookies_path if cookies_path else None
+                                )
+                                gemini_file = upload_and_wait(media_path, mime_type, status, cookie_param=cookies_path if cookies_path else "")
+                                try:
+                                    status.info("Analyzing video structure & style...")
+                                    analysis = generate_with_fallback([gemini_file, ANALYSIS_PROMPT], selected_model, status)
+                                finally:
+                                    try:
+                                        client.files.delete(name=gemini_file.name)
+                                    except Exception:
+                                        pass
+                            status.success("✅ Analyzed via yt-dlp download")
+                        except Exception as e:
+                            status.warning(f"yt-dlp download failed: {e}")
+                            analysis = None
+
+                    # Strategy 3: Try transcript fallback
+                    if not analysis and yt_url:
+                        try:
+                            status.info("🔍 Trying transcript extraction...")
                             vid = extract_youtube_id(url_input)
                             transcript_text = fetch_youtube_transcript_text(vid)
                             if len(transcript_text) < 40:
                                 raise RuntimeError("Transcript too short or unavailable.")
                             contents = f"{ANALYSIS_PROMPT}\n\nTranscript:\n{transcript_text}"
                             analysis = generate_with_fallback(contents, selected_model, status)
-                    else:
-                        status.info("Downloading media from link...")
-                        with tempfile.TemporaryDirectory() as tmpdir:
-                            media_path, mime_type = download_non_youtube_media(url_input.strip(), tmpdir)
-                            gemini_file = upload_and_wait(media_path, mime_type, status)
-                            try:
-                                status.info("Analyzing video structure & style...")
-                                analysis = generate_with_fallback([gemini_file, ANALYSIS_PROMPT], selected_model, status)
-                            finally:
-                                try:
-                                    client.files.delete(name=gemini_file.name)
-                                except Exception:
-                                    pass
+                            status.success("✅ Analyzed via transcript")
+                        except Exception as e:
+                            status.warning(f"Transcript extraction failed: {e}")
+                            analysis = None
+
+                    if not analysis:
+                        raise RuntimeError(
+                            "Could not analyze this video. YouTube may be blocking requests from this server's IP.\n\n"
+                            "**Solutions:**\n"
+                            "1. Try uploading a cookies.txt file above to authenticate with YouTube\n"
+                            "2. Download the video and use the **Upload** tab\n"
+                            "3. Paste the transcript in the **Paste Transcript** tab\n"
+                            "4. Run this app locally on your computer instead of Streamlit Cloud"
+                        )
 
                     status.empty()
                     st.session_state.analysis_result = analysis
@@ -448,7 +473,10 @@ with tab_link:
                     status.empty()
                     st.error(
                         f"Could not analyze this link: {exc}\n\n"
-                        "Tip: If the video is private or blocked by the platform, download it and use the **Upload** tab, or paste its transcript in the **Paste Transcript** tab."
+                        "💡 **Tips:**\n"
+                        "- Upload a cookies.txt file above to authenticate with YouTube\n"
+                        "- Or use the **Upload** tab to upload the video file directly\n"
+                        "- Or paste the transcript in the **Paste Transcript** tab"
                     )
 
 with tab_upload:
@@ -605,9 +633,8 @@ if st.session_state.analysis_result:
 if st.session_state.generated_script:
     st.divider()
     st.header("Step 3: Generate AI Voice")
-    st.caption("Convert your script to natural-sounding speech using free Microsoft edge-tts.")
+    st.caption("Convert your script to natural-sounding speech using Microsoft edge-tts.")
 
-    # Voice selection based on language
     language = language if "language" in dir() else "English"
     voice_options = {
         "English": "en-US-JennyNeural",
@@ -646,7 +673,6 @@ if st.session_state.generated_script:
                         status3.empty()
                         st.success("AI voice generated successfully!")
 
-                        # Offer to download
                         with open(output_audio, "rb") as f:
                             st.download_button(
                                 label="⬇️ Download Audio (.mp3)",
@@ -659,10 +685,8 @@ if st.session_state.generated_script:
                 except Exception as e:
                     status3.error(f"Voice generation failed: {str(e)}")
 
-    # Show audio if generated
     if st.session_state.generated_audio and os.path.exists(st.session_state.generated_audio):
         st.audio(st.session_state.generated_audio, format="audio/mp3")
-
 
 # --- STEP 4: CREATE FINAL VIDEO ---
 if st.session_state.generated_audio and os.path.exists(st.session_state.generated_audio):
@@ -692,11 +716,7 @@ if st.session_state.generated_audio and os.path.exists(st.session_state.generate
                     st.session_state.generated_video = output_video
                     status4.empty()
                     st.success("Final video created successfully!")
-
-                    # Show video preview
                     st.video(output_video)
-
-                    # Offer to download
                     with open(output_video, "rb") as f:
                         st.download_button(
                             label="⬇️ Download Video (.mp4)",
@@ -709,10 +729,8 @@ if st.session_state.generated_audio and os.path.exists(st.session_state.generate
             except Exception as e:
                 status4.error(f"Video creation failed: {str(e)}")
 
-    # Show video if generated
     if st.session_state.generated_video and os.path.exists(st.session_state.generated_video):
         st.video(st.session_state.generated_video)
-
 
 # --- Footer ---
 st.divider()
