@@ -1,6 +1,5 @@
 streamlit>=1.38.0
-google-genai>=2.33.0
-yt-dlp
+google-genai>=1.2.0
+yt-dlp>=2024.0.0
 youtube-transcript-api>=1.2.0
-pillow
-requests
+edge-tts>=6.1.11
