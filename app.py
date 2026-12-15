@@ -332,7 +332,20 @@ def check_ffmpeg_available() -> bool:
     except Exception:
         return False
 
-# --- Script Prompt Builder ---
+# --- Prompts ---
+ANALYSIS_PROMPT = """You are an expert video strategist, scriptwriter, and retention analyst.
+Analyze the provided video (visuals, audio, pacing, delivery, and/or transcript) and extract a complete structural and stylistic blueprint so a creator can make a similar video on a different topic.
+
+Output language: Match the primary language of the video.
+
+Provide a clear, structured breakdown with these exact sections:
+1. **Hook Analysis (0:00–0:05)**: What grabs attention in the first 5 seconds (spoken line, visual action, on-screen text, curiosity gap)?
+2. **Section-by-Section Beat Map**: Break down the video chronologically with timestamps (or sequence order), showing each beat's purpose, duration/pacing, and transition into the next beat.
+3. **Tone, Delivery & Visual Style**: Describe the narrator's voice/energy, sentence length, storytelling device (e.g., listicle, problem-agitate-solve, myth-busting, story arc), B-roll/editing rhythm, and on-screen text style.
+4. **Retention & Turning Points**: Where does the video reset attention, escalate stakes, or deliver the payoff?
+5. **Ending & Call-to-Action (CTA)**: How does it wrap up and transition into the CTA?
+6. **Reusable Script Formula**: Give a concise fill-in-the-blank template capturing this exact video's winning formula."""
+
 def build_script_prompt(
     analysis: str,
     user_input: str,
@@ -363,6 +376,15 @@ def build_script_prompt(
      - **Visual / B-Roll / On-Screen Text:** (specific, actionable visual & editing direction)
      - **Spoken Script:** (exact word-for-word narration written to be spoken aloud naturally—no robotic filler)
 3. **Delivery & Pacing Notes**: 3 quick tips on voice, cuts, and energy to match the reference style."""
+
+
+# --- Safety Check: Ensure required variables exist ---
+if not all([
+    'ANALYSIS_PROMPT' in globals(),
+    'build_script_prompt' in globals(),
+]):
+    st.error("❌ App configuration error: required prompts not loaded. Please refresh the page.")
+    st.stop()
 
 
 # --- STEP 1: ANALYZE REFERENCE VIDEO ---
